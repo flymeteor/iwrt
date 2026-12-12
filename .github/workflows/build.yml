@@ -1,0 +1,138 @@
+name: Build ImmortalWrt 25.12 x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "immortalwrt branch/tag"
+        required: true
+        default: "openwrt-25.12"
+      immortalwrt_sha:
+        description: "pin immortalwrt sha (empty=branch tip)"
+        required: false
+        default: "718b8893212cf03a14e027f77668804df3d1949c"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+      - "configs/**"
+      - "files/**"
+      - "scripts/**"
+
+env:
+  TZ: Asia/Shanghai
+  IMMORTALWRT_REF: ${{ inputs.upstream_ref || 'openwrt-25.12' }}
+  IMMORTALWRT_SHA: ${{ inputs.immortalwrt_sha || '718b8893212cf03a14e027f77668804df3d1949c' }}
+  EASYTIER_LUCI_SHA: "9c51d3f8d2bfcefd039f2ff2354c6a7674293a06"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Free disk & install deps
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3 python3-pip python3-setuptools rsync swig unzip zlib1g-dev file wget ccache zstd jq
+          df -h
+
+      - name: Cache download & toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            immortalwrt/dl
+            immortalwrt/.ccache
+          key: immortalwrt-x86_64-${{ env.IMMORTALWRT_SHA }}-${{ hashFiles('configs/x86_64.seed.config') }}
+          restore-keys: |
+            immortalwrt-x86_64-${{ env.IMMORTALWRT_SHA }}-
+            immortalwrt-x86_64-
+
+      - name: Clone immortalwrt (pinned)
+        run: |
+          git clone --filter=blob:none https://github.com/immortalwrt/immortalwrt.git immortalwrt
+          cd immortalwrt && git checkout "$IMMORTALWRT_SHA"
+          echo "HEAD=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Clone EasyTier luci feed (local feed, prebuilt binaries via upstream Makefile)
+        run: |
+          git clone https://github.com/EasyTier/luci-app-easytier.git easytier-feed && (cd easytier-feed && git checkout 9c51d3f8d2bfcefd039f2ff2354c6a7674293a06)
+          cd easytier-feed && echo "EASYTIER_FEED_HEAD=$(git rev-parse HEAD)" >> "$GITHUB_ENV"; git log -1 --oneline
+          ls easytier luci-app-easytier
+
+      - name: Feeds (official 25.12 pinned by branch + local easytier)
+        working-directory: immortalwrt
+        run: |
+          cat > feeds.conf.default <<EOF
+          src-git packages https://github.com/immortalwrt/packages.git^549197cb3be7e3c6ebd9bed6fe3723bdb8ab5e7e
+          src-git luci https://github.com/immortalwrt/luci.git^4b4ebd805036409f37529d20c604cd795fa762b8
+          src-git routing https://github.com/openwrt/routing.git^bfe1c696846e6c5bf69df97d155f639879cf9729
+          src-git telephony https://github.com/openwrt/telephony.git^openwrt-25.12
+          src-link easytier $GITHUB_WORKSPACE/easytier-feed
+          EOF
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure (seed only, assert required packages)
+        working-directory: immortalwrt
+        run: |
+          cp "$GITHUB_WORKSPACE/configs/x86_64.seed.config" .config
+          make defconfig
+          echo "=== required assertions ==="
+          fail=0
+          for p in luci-app-homeproxy sing-box xray-core zerotier luci-app-zerotier rtp2httpd luci-app-rtp2httpd vnstat2 luci-app-vnstat2 vlmcsd luci-app-vlmcsd easytier luci-app-easytier dnsmasq-full firewall4 wireguard-tools; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then echo "OK $p"; else echo "MISSING $p"; fail=1; fi
+          done
+          for p in daed dae acme-acmesh gost miniupnpd-nftables sqm-scripts chinadns-ng mosdns; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then echo "FORBIDDEN PRESENT $p"; fail=1; else echo "OK absent $p"; fi
+          done
+          test "$fail" = "0" || { echo "config assertion FAILED"; exit 1; }
+
+      - name: Overlay files (cf_ddns.sh redacted template, if present)
+        working-directory: immortalwrt
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/files" ]; then cp -r "$GITHUB_WORKSPACE/files/"* files/ 2>/dev/null || true; fi
+          ls -la files/etc/cf_ddns.sh 2>/dev/null && head -3 files/etc/cf_ddns.sh || echo "no cf_ddns overlay (ok)"
+
+      - name: Download sources
+        working-directory: immortalwrt
+        run: make download -j"$(nproc)"
+
+      - name: Build
+        working-directory: immortalwrt
+        run: |
+          make -j"$(nproc)" IGNORE_ERRORS=1 V=s 2>&1 | tee build.log
+          grep -E "ERROR|Failed" build.log | head -50 || true
+
+      - name: Collect artifact (legacy ext4-combined preferred)
+        run: |
+          mkdir -p out
+          ls -lh immortalwrt/bin/targets/x86/64/ || true
+          cp immortalwrt/bin/targets/x86/64/immortalwrt-*x86-64-generic-ext4-combined.img.gz out/ 2>/dev/null || cp immortalwrt/bin/targets/x86/64/*ext4-combined.img.gz out/
+          cp immortalwrt/bin/targets/x86/64/*.manifest out/ 2>/dev/null || true
+          cp immortalwrt/.config out/config.buildinfo 2>/dev/null || true
+          (cd out && sha256sum immortalwrt-*ext4-combined.img.gz > sha256sums.txt; cat sha256sums.txt; ls -lh)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-x86-64-ext4-combined-${{ github.sha }}
+          path: out/
+
+      - name: Create Release (image only, no secrets)
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v25.12-custom-${{ github.run_number }}
+          name: ImmortalWrt 25.12 custom ${{ github.run_number }}
+          body: |
+            Source build from immortalwrt@${{ env.IMMORTALWRT_SHA }}
+            EasyTier feed: ${{ env.EASYTIER_FEED_HEAD }}
+            Image: ext4-combined (legacy BIOS). Verify sha256sums.txt before flashing.
+            Kept: HomeProxy, EasyTier, ZeroTier, rtp2httpd, vnstat2, vlmcsd. Deleted: daed, NullPrivate, acme, gost, upnp, sqm.
+          files: out/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
