@@ -92,6 +92,8 @@ jobs:
           grep -q "^CONFIG_TARGET_ROOTFS_EXT4FS=y" .config || { echo "MISSING ROOTFS_EXT4FS"; fail=1; }
           grep -q "^CONFIG_GRUB_IMAGES=y" .config || { echo "MISSING GRUB_IMAGES (combined img)"; fail=1; }
           grep -q "^CONFIG_TARGET_x86_64=y" .config || { echo "MISSING TARGET_x86_64"; fail=1; }
+          grep -q "^CONFIG_TARGET_ROOTFS_PARTSIZE=" .config || { echo "MISSING ROOTFS_PARTSIZE"; fail=1; }
+          PS=$(sed -n 's/^CONFIG_TARGET_ROOTFS_PARTSIZE=//p' .config); echo "ROOTFS_PARTSIZE=$PS"; [ "${PS:-0}" -ge 256 ] 2>/dev/null || { echo "ROOTFS_PARTSIZE too small: ${PS} (ext4 rootfs ~165MiB needs >=256)"; fail=1; }
           test "$fail" = "0" || { echo "config assertion FAILED"; exit 1; }
 
       - name: Overlay files (cf_ddns.sh redacted template, if present)
@@ -107,17 +109,36 @@ jobs:
       - name: Build
         working-directory: immortalwrt
         run: |
-          make -j"$(nproc)" IGNORE_ERRORS=1 V=s 2>&1 | tee build.log
-          grep -E "ERROR|Failed" build.log | head -50 || true
+          set -o pipefail
+          make -j"$(nproc)" IGNORE_ERRORS=1 V=s 2>&1 | tee build.log; build_rc=$?
+          echo "BUILD_MAKE_EXIT=$build_rc"
+          grep -E "ERROR:|failed to build|out of space" build.log | head -50 || true
+          # Fail loudly on image-generation failures that IGNORE_ERRORS would mask
+          if grep -q "ERROR: target/linux failed to build" build.log; then echo "TARGET/LINUX IMAGE BUILD FAILED (see build.log above)"; exit 1; fi
+          exit $build_rc
 
       - name: Collect artifact (legacy ext4-combined preferred)
+        if: always()
         run: |
           mkdir -p out
           ls -lh immortalwrt/bin/targets/x86/64/ || true
-          cp immortalwrt/bin/targets/x86/64/immortalwrt-*x86-64-generic-ext4-combined.img.gz out/ 2>/dev/null || cp immortalwrt/bin/targets/x86/64/*ext4-combined.img.gz out/
+          cp immortalwrt/bin/targets/x86/64/*ext4-combined.img.gz out/ 2>/dev/null || echo "WARNING: no ext4-combined image produced"
           cp immortalwrt/bin/targets/x86/64/*.manifest out/ 2>/dev/null || true
           cp immortalwrt/.config out/config.buildinfo 2>/dev/null || true
-          (cd out && sha256sum immortalwrt-*ext4-combined.img.gz > sha256sums.txt; cat sha256sums.txt; ls -lh)
+          cp immortalwrt/build.log out/build.log 2>/dev/null || true
+          (cd out && sha256sum *ext4-combined.img.gz > sha256sums.txt 2>/dev/null || true; cat sha256sums.txt 2>/dev/null || true; ls -lh)
+          ls out/*ext4-combined.img.gz >/dev/null 2>&1 || { echo "NO COMBINED IMAGE - see uploaded build.log/config"; exit 1; }
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-${{ github.run_number }}
+          path: |
+            out/
+            immortalwrt/build.log
+            immortalwrt/.config
+          if-no-files-found: warn
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
