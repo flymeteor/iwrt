@@ -89,6 +89,9 @@ jobs:
           for p in daed dae acme-acmesh gost miniupnpd-nftables sqm-scripts chinadns-ng mosdns; do
             if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then echo "FORBIDDEN PRESENT $p"; fail=1; else echo "OK absent $p"; fi
           done
+          grep -q "^CONFIG_TARGET_ROOTFS_EXT4FS=y" .config || { echo "MISSING ROOTFS_EXT4FS"; fail=1; }
+          grep -q "^CONFIG_GRUB_IMAGES=y" .config || { echo "MISSING GRUB_IMAGES (combined img)"; fail=1; }
+          grep -q "^CONFIG_TARGET_x86_64=y" .config || { echo "MISSING TARGET_x86_64"; fail=1; }
           test "$fail" = "0" || { echo "config assertion FAILED"; exit 1; }
 
       - name: Overlay files (cf_ddns.sh redacted template, if present)
